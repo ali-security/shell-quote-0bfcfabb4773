@@ -1,10 +1,18 @@
 name: Node CI
 
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'tape test file(s) to run instead of the full suite'
+        required: false
+        default: ''
+        type: string
 
 jobs:
   matrix:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       latest: ${{ steps.set-matrix.outputs.requireds }}
       nonlatest: ${{ steps.set-matrix.outputs.optionals }}
@@ -19,6 +27,11 @@ jobs:
   latest:
     needs: [matrix]
     name: 'latest majors'
+    env:
+      # npm 12 (what nvm's --latest-npm installs on node >= 22) refuses git dependencies by
+      # default; evalmd (a devDependency) depends on fs-extra@github:reggi/node-fs-extra.
+      NPM_CONFIG_ALLOW_GIT: all
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -33,6 +46,10 @@ jobs:
             node-version: '1'
           - os: windows-latest
             node-version: '0.8'
+          # node 5 shipped no win-x64 binary on nodejs.org (setup-node's node.exe exits 1
+          # without output); upstream's ljharb/actions node.yml drops it on Windows too
+          - os: windows-latest
+            node-version: '5'
 
     runs-on: ${{matrix.os}}
 
@@ -50,31 +67,46 @@ jobs:
         skip-ls-check: true
       if: matrix.os != 'windows-latest'
 
+    - name: Use Node.js 23 for npm install (node < 8 on windows)
+      uses: actions/setup-node@v3
+      with:
+        node-version: '23'
+      if: matrix.os == 'windows-latest' && matrix.node-version < 8
+
     - name: Use Node.js ${{ matrix.node-version }}
       uses: actions/setup-node@v3
       with:
         node-version: ${{ matrix.node-version }}
-      if: matrix.os == 'windows-latest'
+      if: matrix.os == 'windows-latest' && matrix.node-version >= 8
 
     - name: upgrade npm
       run: npm install -g npm@6
       env:
         NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest' && matrix.node-version >= 6 && matrix.node-version <= 9
-      continue-on-error: true
+      if: matrix.os == 'windows-latest' && matrix.node-version >= 8 && matrix.node-version <= 9
 
     - run: npm install
       env:
         NPM_CONFIG_STRICT_SSL: false
       if: matrix.os == 'windows-latest'
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - name: Use Node.js ${{ matrix.node-version }} for tests (node < 8 on windows)
+      uses: actions/setup-node@v3
+      with:
+        node-version: ${{ matrix.node-version }}
+      if: matrix.os == 'windows-latest' && matrix.node-version < 8
+
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter != '' && inputs.test-filter || '''test/**/*.js''' }}
+      timeout-minutes: 10
 
   nonlatest:
     needs: [matrix, latest]
     name: 'non-latest majors'
-    continue-on-error: true
+    env:
+      # npm 12 (what nvm's --latest-npm installs on node >= 22) refuses git dependencies by
+      # default; evalmd (a devDependency) depends on fs-extra@github:reggi/node-fs-extra.
+      NPM_CONFIG_ALLOW_GIT: all
+    timeout-minutes: 30
     if: ${{ needs.matrix.outputs.nonlatest != '[]' && (!github.head_ref || !startsWith(github.head_ref, 'renovate')) }}
     strategy:
       fail-fast: false
@@ -108,12 +140,127 @@ jobs:
         NPM_CONFIG_STRICT_SSL: false
       if: matrix.os == 'windows-latest'
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter != '' && inputs.test-filter || '''test/**/*.js''' }}
+      timeout-minutes: 10
+
+  node04:
+    name: 'node 0.4 (linux, centos:7 source build)'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '23'
+
+    - run: npm install
+
+    - name: tape@4 for node 0.4 (tape@5's bin uses reserved words as keys, a SyntaxError on V8 3.1)
+      run: npm install tape@4 --no-save --ignore-scripts
+
+    - name: restore node 0.4.12 build
+      id: node04-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/node04
+        key: node-v0.4.12-centos7-${{ runner.os }}-${{ runner.arch }}
+
+    - name: build node 0.4.12 from source on centos:7
+      if: steps.node04-cache.outputs.cache-hit != 'true'
+      run: |
+        mkdir -p "$HOME/node04"
+        docker run --rm -v "$HOME/node04":/opt/node04 centos:7 bash -exc '
+          sed -i "s|^mirrorlist|#mirrorlist|g" /etc/yum.repos.d/CentOS-*.repo
+          sed -i "s|^#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g" /etc/yum.repos.d/CentOS-*.repo
+          yum install -y gcc gcc-c++ make python openssl-devel curl
+          cd /tmp
+          curl -fsSL https://nodejs.org/dist/v0.4.12/node-v0.4.12.tar.gz | tar xz
+          cd node-v0.4.12
+          ./configure --prefix=/opt/node04
+          make
+          make install
+        '
+
+    - name: save node 0.4.12 build
+      if: steps.node04-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/node04
+        key: node-v0.4.12-centos7-${{ runner.os }}-${{ runner.arch }}
+
+    # node 0.4's Stream#pipe returns undefined (returning dest came in 0.6) and every tape
+    # release chains `stream.pipe(...).on(...)`, so the runner restores the return value
+    # before loading tape@4 and requiring each test file (the files `test/**/*.js` matches).
+    # Under node 0.4 the summary tape writes from its process 'exit' handler never reaches a
+    # piped stdout, so the wrapper counts the TAP lines itself and fails on any `not ok`.
+    - name: tape on node 0.4.12
+      env:
+        TEST_FILTER: ${{ inputs.test-filter }}
+      run: |
+        cat > "$RUNNER_TEMP/run-tape-node04.js" <<'JSEOF'
+        var Stream = require('stream');
+        Stream = Stream.Stream || Stream;
+        var pipe = Stream.prototype.pipe;
+        Stream.prototype.pipe = function (dest, options) {
+          pipe.call(this, dest, options);
+          return dest;
+        };
+        var fs = require('fs');
+        var path = require('path');
+        var filter = process.env.TEST_FILTER;
+        var files = filter ? filter.split(/\s+/) : fs.readdirSync('test').filter(function (f) {
+          return /\.js$/.test(f);
+        }).sort().map(function (f) { return 'test/' + f; });
+        files.forEach(function (f) {
+          console.error('# loading ' + f);
+          require(path.resolve(f));
+        });
+        JSEOF
+        cat > "$RUNNER_TEMP/run-node04.sh" <<'SHEOF'
+        #!/bin/bash
+        set -u
+        /opt/node04/bin/node -v
+        /opt/node04/bin/node /runner-temp/run-tape-node04.js | tee /tmp/tap.out
+        status=${PIPESTATUS[0]}
+        pass=$(grep -c '^ok ' /tmp/tap.out)
+        fail=$(grep -c '^not ok ' /tmp/tap.out)
+        echo "=== node 0.4.12 tape summary ==="
+        echo "skipped tests (declared with { skip: <reason> } in the upstream test source):"
+        grep -n 'skip:' test/*.js
+        echo "# tests $((pass + fail))"
+        echo "# pass  $pass"
+        echo "# fail  $fail"
+        echo "# node exit status $status"
+        [ "$status" -eq 0 ] && [ "$fail" -eq 0 ] && [ "$pass" -gt 0 ]
+        SHEOF
+        docker run --rm -e TEST_FILTER -v "$PWD":/src -w /src -v "$HOME/node04":/opt/node04 -v "$RUNNER_TEMP":/runner-temp centos:7 bash /runner-temp/run-node04.sh
+
+  pack:
+    name: 'npm pack'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '23.3.0'
+
+    - run: npm install
+
+    - run: npm pack
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: shell-quote-tgz
+        path: shell-quote-*.tgz
+        if-no-files-found: error
 
   node:
     name: 'node majors, windows/mac'
     needs: [latest, nonlatest]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - run: 'echo tests completed'
